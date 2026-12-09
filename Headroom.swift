@@ -769,6 +769,7 @@ final class Model: ObservableObject {
     private(set) var scannedContainers = false  // at least once since the popover opened
     private(set) var reasons: [String] = []
     private(set) var cause = Cause.none
+    private(set) var busiest = SortKey.memory  // what the Dynamic sort shows: .memory or .cpu
     private(set) var cpuSplit: (user: Double, system: Double) = (0, 0)  // percent of the whole Mac
     private(set) var disk: (free: Double, total: Double)?
     private var tickCount = 0
@@ -869,9 +870,20 @@ final class Model: ObservableObject {
         tickCount += 1
         push(&memHistory, s.memUsed)
         push(&swapHistory, s.swapUsed)
+        updateBusiest()
         judge()
         refreshLabel()
         if isOpen { objectWillChange.send() }
+    }
+
+    // CPU busy % against memory used as a % of RAM. It switches only when the
+    // other one leads by 5 points, so the list doesn't flip on every tick
+    // while the two are close.
+    private func updateBusiest() {
+        let mem = sample.memUsed / max(sample.total, 1) * 100
+        let cpu = cpuNow
+        if busiest == .memory, cpu > mem + 5 { busiest = .cpu }
+        else if busiest == .cpu, mem > cpu + 5 { busiest = .memory }
     }
 
     func refreshLabel() {
@@ -1257,7 +1269,8 @@ extension Color {
                                    dark: .systemOrange)
 }
 
-enum SortKey: String, CaseIterable { case memory = "Memory", cpu = "CPU" }
+// Dynamic follows whichever of CPU and memory is more loaded right now.
+enum SortKey: String, CaseIterable { case memory = "Memory", cpu = "CPU", dynamic = "Dynamic" }
 
 // One button style for the whole popover. The system macOS styles don't react
 // to the pointer, so every button here lights up on hover and dims on press.
@@ -1423,8 +1436,8 @@ struct ContentView: View {
         .frame(width: 340)
         .onAppear {
             model.opened()
-            // Open on the list that shows the culprit.
-            sort = model.cause == .cpu ? .cpu : .memory
+            // Open on the list that shows the culprit, unless Dynamic is already picked.
+            if sort != .dynamic { sort = model.cause == .cpu ? .cpu : .memory }
         }
         .onDisappear {
             model.closed()
@@ -1531,7 +1544,8 @@ struct ContentView: View {
         // Container engines get their own card below, with the same total.
         let engines: Set<String> = showDocker ? Set(model.engineCards.map(\.name)) : []
         let all = model.apps.filter { !engines.contains($0.name) && $0.name != "Headroom" }
-        let key: (AppUsage) -> Double = { sort == .memory ? $0.mb : $0.cpu }
+        let shown = shownSort
+        let key: (AppUsage) -> Double = { shown == .memory ? $0.mb : $0.cpu }
         let sorted = all.sorted { key($0) > key($1) }
         // "More" lists everything that amounts to anything, in a scrolling list.
         let rows = showAll ? sorted.filter { $0.mb >= 10 || $0.cpu >= 1 } : Array(sorted.prefix(appCount))
@@ -1540,7 +1554,7 @@ struct ContentView: View {
         return Card {
             VStack(spacing: 2) {
                 HStack {
-                    Text(rows.contains { isHot($0) } ? "Using the most \(sort == .cpu ? "CPU" : "memory")"
+                    Text(rows.contains { isHot($0) } ? "Using the most \(shown == .cpu ? "CPU" : "memory")"
                          : showAll ? "All apps" : "Top apps")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -1551,8 +1565,14 @@ struct ContentView: View {
                         }
                         .pickerStyle(.inline)
                     } label: {
-                        Text(sort.rawValue)
+                        // Dynamic shows the list it picked behind an "auto" mark: "Ⓐ CPU".
+                        if sort == .dynamic {
+                            Text("\(Image(systemName: "a.circle")) \(shown.rawValue)")
+                        } else {
+                            Text(sort.rawValue)
+                        }
                     }
+                    .help(sort == .dynamic ? "Dynamic: showing \(shown == .cpu ? "CPU" : "memory"), the busier of the two right now" : "")
                     .menuStyle(.borderlessButton)
                     .font(.subheadline)
                     .fixedSize()
@@ -1564,10 +1584,10 @@ struct ContentView: View {
                     ProgressView().controlSize(.small).frame(height: 26 * CGFloat(appCount))
                 }
                 let list = ForEach(rows) { app in
-                    AppRow(app: app, sort: sort, share: key(app) / top, hot: isHot(app),
+                    AppRow(app: app, sort: shown, share: key(app) / top, hot: isHot(app),
                            model: model)
                     if model.expandedApps.contains(app.name) {
-                        Breakdown(app: app, sort: sort)
+                        Breakdown(app: app, sort: shown)
                     }
                 }
                 // Rows have fixed heights, so the list's height is arithmetic:
@@ -1606,12 +1626,15 @@ struct ContentView: View {
         }
     }
 
+    // The list actually shown: Dynamic resolves to memory or CPU.
+    var shownSort: SortKey { sort == .dynamic ? model.busiest : sort }
+
     // Only when the Mac actually is slow, and only for what is slowing it: a big app on a
     // healthy Mac isn't to blame, and an orange row under a green "Running smoothly" (or a
     // memory-heavy app while the CPU is the problem) contradicts the verdict.
     func isHot(_ app: AppUsage) -> Bool {
         guard model.status.verdict != .smooth, !app.isSystem else { return false }
-        return sort == .memory ? model.cause == .memory && app.mb >= 2048
+        return shownSort == .memory ? model.cause == .memory && app.mb >= 2048
                                : model.cause == .cpu && cpuShare(app.cpu) >= 25
     }
 
