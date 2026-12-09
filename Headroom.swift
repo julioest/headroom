@@ -1410,7 +1410,8 @@ struct ContentView: View {
             if showSettings {
                 SettingsView(model: model) { showSettings = false }
             } else {
-                header
+                // Nothing to report, nothing to show: the tiles already say all is well.
+                if !isQuiet { header }
                 HStack(spacing: 8) { tiles }
                 appsCard
                 if showDocker {
@@ -1464,6 +1465,12 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    // Smooth with no reason or culprit to name: the green card would only say
+    // "Running smoothly", so it stays out of the way.
+    var isQuiet: Bool {
+        model.status.verdict == .smooth && model.reasons.isEmpty && model.culprit == nil
     }
 
     // The culprit line already names a CPU share; saying "(91%)" twice reads as noise,
