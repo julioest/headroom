@@ -195,6 +195,7 @@ enum Pref {
     static let menuText = "menuText"  // MenuText raw value
     static let appCount = "appCount"  // apps listed in the popover
     static let showDocker = "showDocker"
+    static let showSwap = "showSwap"  // SwapTile raw value
     static let lastContainers = "lastRunningContainers"  // offered back after Docker breaks
 }
 
@@ -207,6 +208,20 @@ enum MenuText: String, CaseIterable {
         case .none: return "Icon only"
         case .memory: return "Icon and MEM %"
         case .cpu: return "Icon and CPU %"
+        }
+    }
+}
+
+// When the Swap tile is shown. Many Macs never swap, so a tile reading
+// "0.0 GB" all day is noise.
+enum SwapTile: String, CaseIterable {
+    case always, inUse, never
+
+    var label: String {
+        switch self {
+        case .always: return "Always"
+        case .inUse: return "When in use"
+        case .never: return "Never"
         }
     }
 }
@@ -1403,6 +1418,7 @@ struct ContentView: View {
     @State private var showSettings = false
     @AppStorage(Pref.appCount) private var appCount = 5
     @AppStorage(Pref.showDocker) private var showDocker = true
+    @AppStorage(Pref.showSwap) private var showSwap = SwapTile.always.rawValue
     @State private var showAll = false  // "Show all" lasts until the popover closes
 
     var body: some View {
@@ -1514,6 +1530,7 @@ struct ContentView: View {
         // Swap lives on the startup disk, so this tile also watches disk space.
         let disk = model.disk
         let diskLow = (disk?.free ?? .infinity) < 10
+        if swapTileShown(diskLow: diskLow) {
         let diskColor: Color = (disk?.free ?? .infinity) < 5 ? .red : diskLow ? .orange : .gray
         Tile(label: "Swap", value: String(format: "%.1f GB", s.swapUsed),
              detail: diskLow ? String(format: "%.0f GB disk free", disk!.free) : swapWord,
@@ -1523,6 +1540,17 @@ struct ContentView: View {
              parts: disk.map { [($0.total - $0.free, diskColor)] } ?? [], partsTotal: disk?.total ?? 1,
              partsLabel: disk == nil ? nil : "Disk",
              partsHelp: disk.map { String(format: "Startup disk: %.0f GB free of %.0f GB", $0.free, $0.total) } ?? "")
+        }
+    }
+
+    // "When in use": any swap that shows as more than 0.0 GB. A nearly full
+    // disk shows the tile too, since its warning lives there.
+    func swapTileShown(diskLow: Bool) -> Bool {
+        switch SwapTile(rawValue: showSwap) ?? .always {
+        case .always: return true
+        case .never: return false
+        case .inUse: return model.sample.swapUsed >= 0.05 || diskLow
+        }
     }
 
     // MARK: Apps
@@ -2344,6 +2372,7 @@ struct SettingsView: View {
     @AppStorage(Pref.menuText) private var menuText = MenuText.none.rawValue
     @AppStorage(Pref.appCount) private var appCount = 5
     @AppStorage(Pref.showDocker) private var showDocker = true
+    @AppStorage(Pref.showSwap) private var showSwap = SwapTile.always.rawValue
     @State private var loginStatus = LoginItem.status
     @State private var loginError: String?
 
@@ -2402,6 +2431,14 @@ struct SettingsView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
+                        .fixedSize()
+                    }
+                    Divider()
+                    SettingRow("Show Swap") {
+                        Picker("Show Swap", selection: $showSwap) {
+                            ForEach(SwapTile.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                        }
+                        .labelsHidden()
                         .fixedSize()
                     }
                     Divider()
