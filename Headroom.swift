@@ -90,6 +90,7 @@ struct ProcUsage: Identifiable {
     let detail: String?  // "~/Documents/Code/AI/workflows", nil for the app's main process
     let mb: Double
     let cpu: Double
+    var sysCPU = 0.0  // the part of cpu spent in the kernel on its behalf
 }
 
 // Processes of one app that share a label, as one row of the app's breakdown.
@@ -112,6 +113,7 @@ struct AppUsage: Identifiable {
     let procs: [ProcUsage]
 
     var count: Int { procs.count }
+    var sysCPU: Double { procs.reduce(0) { $0 + $1.sysCPU } }
 
     // Same label -> one row, with a count. The detail stays only when every
     // process in the row agrees on it; otherwise it names the biggest one.
@@ -333,6 +335,7 @@ final class ProcScanner: @unchecked Sendable {
     static let vmLabel = "Linux VM"
 
     private var lastCPU: [pid_t: UInt64] = [:]  // ns
+    private var lastSys: [pid_t: UInt64] = [:]  // ns, kernel time only
     private var lastWall: UInt64 = 0  // ns
     // pid -> app it belongs to. Worked out once per process, not every scan.
     private var owners: [pid_t: Owner] = [:]
@@ -366,6 +369,7 @@ final class ProcScanner: @unchecked Sendable {
         let got = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
 
         var cpuNow: [pid_t: UInt64] = [:]
+        var sysNow: [pid_t: UInt64] = [:]
         var seen: [pid_t: Owner] = [:]
         var order: [String] = []
         var groups: [String: (bundle: String?, system: Bool, procs: [ProcUsage])] = [:]
@@ -383,6 +387,10 @@ final class ProcScanner: @unchecked Sendable {
             cpuNow[pid] = t
             var cpu = 0.0
             if wall > 0, let prev = lastCPU[pid], t >= prev { cpu = Double(t - prev) / wall * 100 }
+            let st = UInt64(Double(ri.ri_system_time) * ticksToNs)
+            sysNow[pid] = st
+            var sys = 0.0
+            if wall > 0, let prev = lastSys[pid], st >= prev { sys = min(Double(st - prev) / wall * 100, cpu) }
             let mb = Double(ri.ri_phys_footprint) / 1_048_576
             guard mb >= 1 || cpu > 0 else { continue }
 
@@ -394,11 +402,12 @@ final class ProcScanner: @unchecked Sendable {
                 groups[owner.name] = (owner.bundle, true, [])
             }
             groups[owner.name]!.procs.append(ProcUsage(pid: pid, label: owner.label, detail: owner.detail,
-                                                       mb: mb, cpu: cpu))
+                                                       mb: mb, cpu: cpu, sysCPU: sys))
             groups[owner.name]!.system = groups[owner.name]!.system && owner.system
             if groups[owner.name]!.bundle == nil { groups[owner.name]!.bundle = owner.bundle }
         }
         lastCPU = cpuNow
+        lastSys = sysNow
         owners = seen  // drops exited pids, so a reused pid gets looked up again
 
         return order.map { name in
@@ -1247,6 +1256,7 @@ extension Color {
                                dark: .white.withAlphaComponent(0.07))
     static let cardEdge = adaptive(light: .black.withAlphaComponent(0.06),
                                    dark: .white.withAlphaComponent(0.08))
+    static let compressed = Color.blue.opacity(0.45)  // apps' memory, squeezed
     static let track = adaptive(light: .black.withAlphaComponent(0.08),
                                 dark: .white.withAlphaComponent(0.12))
     static let hover = adaptive(light: .black.withAlphaComponent(0.05),
@@ -1487,11 +1497,13 @@ struct ContentView: View {
              detail: model.pressureLabel,
              detailColor: s.pressure >= 4 ? .red : s.pressure >= 2 ? .warnText : .secondary,
              history: model.memHistory, maxY: s.total, color: memColor,
-             parts: [(s.appMem, .blue), (s.wired, .teal), (s.compressed, .purple)], partsTotal: s.total,
-             partsHelp: String(format: "App %.1f GB · Wired %.1f GB · Compressed %.1f GB · Free and cache %.1f GB",
-                               s.appMem, s.wired, s.compressed, max(s.total - s.memUsed, 0)))
-            .help(String(format: "%.1f of %.0f GB in use. Pressure: %@", s.memUsed, s.total,
-                         model.pressureLabel.lowercased()))
+             // macOS's own share first, then apps, then compressed (app memory squeezed
+             // to make room, so a lighter blue). CPU uses the same order and colors.
+             parts: [(s.wired, .teal), (s.appMem, .blue), (s.compressed, .compressed)], partsTotal: s.total,
+             partsHelp: String(format: "Teal: macOS (wired) %.1f GB\nBlue: apps %.1f GB\nLight blue: compressed %.1f GB\nGrey: free and cache %.1f GB",
+                               s.wired, s.appMem, s.compressed, max(s.total - s.memUsed, 0)),
+             help: String(format: "%.1f of %.0f GB in use. Pressure: %@", s.memUsed, s.total,
+                          model.pressureLabel.lowercased()))
             .accessibilityLabel(String(format: "Memory, %.1f of %.0f GB in use, %@ pressure", s.memUsed, s.total,
                                        model.pressureLabel.lowercased()))
 
@@ -1507,9 +1519,9 @@ struct ContentView: View {
              detailColor: heat?.1 ?? .secondary,
              history: model.cpuHistory, maxY: 100,
              color: model.cpuNow > 90 ? .red : model.cpuNow > 70 ? .orange : .blue,
-             parts: [(model.cpuSplit.user, .blue), (model.cpuSplit.system, .teal)], partsTotal: 100,
-             partsHelp: String(format: "User %.0f%% · System %.0f%% · Idle %.0f%%", model.cpuSplit.user,
-                               model.cpuSplit.system, max(100 - model.cpuNow, 0)))
+             parts: [(model.cpuSplit.system, .teal), (model.cpuSplit.user, .blue)], partsTotal: 100,
+             partsHelp: String(format: "Teal: macOS (system) %.0f%%\nBlue: apps (user) %.0f%%\nGrey: idle %.0f%%",
+                               model.cpuSplit.system, model.cpuSplit.user, max(100 - model.cpuNow, 0)))
 
         // Swap lives on the startup disk, so this tile also watches disk space.
         let disk = model.disk
@@ -1673,6 +1685,7 @@ struct Tile: View {
     var partsTotal: Double = 1
     var partsLabel: String? = nil  // names the bar when it measures something else (the Swap tile's disk)
     var partsHelp = ""
+    var help = ""  // about the tile as a whole; the tooltip adds partsHelp under it
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
@@ -1695,7 +1708,6 @@ struct Tile: View {
             // Same height with or without the label, so the three tiles line up.
             .frame(height: 11)
             .padding(.top, 1)
-            .help(partsHelp)
             Sparkline(values: history, maxY: maxY, color: color)
                 .frame(height: 20)
                 .accessibilityHidden(true)
@@ -1708,6 +1720,9 @@ struct Tile: View {
             shape.fill(Color.card)
             shape.strokeBorder(Color.cardEdge, lineWidth: 0.5)
         }
+        // One tooltip for the whole tile: a separate one on the bar lost to the
+        // tile's, so hovering the bar never showed what its colors mean.
+        .help([help, partsHelp].filter { !$0.isEmpty }.joined(separator: "\n\n"))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(label), \(value), \(detail)")
         .accessibilityValue(partsHelp)
@@ -1783,16 +1798,26 @@ struct SparkShape: Shape {
 }
 
 // Thin capsule showing a row's share of the biggest row.
+// In the CPU list the start of the bar is teal, the kernel's share of the app's
+// CPU, matching the CPU tile: teal for macOS first, then blue for the app's own work.
 struct ShareBar: View {
     let share: Double
     let color: Color
+    var kernel = 0.0  // fraction of the filled part that is kernel time
 
     var body: some View {
         GeometryReader { g in
+            let w = max(4, g.size.width * min(max(share, 0), 1))
+            let k = w * min(max(kernel, 0), 1)
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.track)
-                Capsule().fill(color)
-                    .frame(width: max(4, g.size.width * min(max(share, 0), 1)))
+                Capsule().fill(color).frame(width: w)
+                if k >= 1 {
+                    // Teal over the start of the bar, clipped to the bar's capsule.
+                    HStack(spacing: 0) { Color.teal.frame(width: k); Spacer(minLength: 0) }
+                        .frame(width: w)
+                        .clipShape(Capsule())
+                }
             }
         }
         .frame(width: 56, height: 5)
@@ -1837,7 +1862,8 @@ struct AppRow: View {
                     Button("Quit…") { confirming = true }
                         .buttonStyle(.hoverSmall)
                 } else {
-                    ShareBar(share: share, color: hot ? .orange : .accentColor)
+                    ShareBar(share: share, color: hot ? .orange : .blue,
+                             kernel: sort == .cpu && app.cpu > 0 ? app.sysCPU / app.cpu : 0)
                 }
                 Text(sort == .memory ? formatMB(app.mb) : String(format: "%.0f%%", cpuShare(app.cpu)))
                     .monospacedDigit()
@@ -1874,6 +1900,9 @@ struct AppRow: View {
 
     var tooltip: String {
         var parts = [formatMB(app.mb), String(format: "%.0f%% CPU", cpuShare(app.cpu))]
+        if app.cpu > 0.5, app.sysCPU / app.cpu >= 0.05 {
+            parts.append(String(format: "%.0f%% of it in macOS's kernel", app.sysCPU / app.cpu * 100))
+        }
         if app.count > 1 { parts.append("\(app.count) processes") }
         if app.hasBreakdown { parts.append("click for a breakdown") }
         if hot { parts.append("high for this Mac right now") }
