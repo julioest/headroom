@@ -18,6 +18,7 @@ I use Docker every day for work, usually with a few copies of the same site runn
 
 - **Status line:** *Running smoothly*, *A bit busy* or *Slowing down*, plus the reason and the app responsible, like "Chrome is using 6.1 GB". It goes by macOS's own memory pressure level, whether swap is growing, whether CPU stays high for 30 seconds, whether macOS is throttling a hot CPU, and whether the disk is almost full.
 - **Memory, CPU and swap:** each with a graph of the last 15 minutes and a breakdown bar. Memory splits into app, wired and compressed. CPU splits into user and system time. Swap shows how full the startup disk is, since that's where swap lives.
+- **Battery:** the charge left and macOS's estimate of the time remaining. By default it shows only while the Mac is unplugged and below 100%.
 - **Top apps:** the apps using the most memory or CPU, with helper processes counted under their app, the way Activity Monitor groups them. Hover a row to quit the app.
 - **Breakdown:** click an app to see what its memory is made of: the scripts a Python is running and the folders they run in, a browser's web content next to its extensions, an IDE next to its helpers, each Claude Code session by project. "More…" lists every app instead of the top few, each with the same breakdown.
 - **Containers:** grouped by compose project, if Docker Desktop or OrbStack is running. Hover to stop or start them, click a port to open it in your browser, and stop any container that keeps crashing. When the Docker VM holds a lot more memory than its containers use, or Docker stops responding, Headroom offers to restart Docker, then starts the containers that were running. OrbStack gives memory back on its own, so it gets no such offer.
@@ -28,7 +29,7 @@ The menu bar icon is a capsule that fills up as your Mac gets busy. The empty sp
 
 <img src="screenshots/headroom-slowing-down.png" width="40%" alt="Headroom naming ffmpeg as the app slowing the Mac down">
 
-Click the gear for **Settings**: open at login, show `MEM` or `CPU` percent next to the icon, how many apps to list, and whether to show containers.
+Click the gear for **Settings**: open at login, show `MEM` or `CPU` percent next to the icon, how many apps to list, whether to show containers, and when to show the battery.
 
 ## Performance
 
