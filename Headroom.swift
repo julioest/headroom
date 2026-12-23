@@ -7,6 +7,7 @@
 
 import SwiftUI
 import Darwin
+import IOKit.ps
 import ServiceManagement
 
 let gb = 1_073_741_824.0
@@ -152,6 +153,17 @@ struct Sample {
     var swapUsed = 0.0  // GB
     var cpuTicks: (user: UInt64, system: UInt64, idle: UInt64) = (0, 0, 0)
     var thermal = ProcessInfo.ThermalState.nominal  // fair, serious, critical = throttling
+    var battery: Battery?  // nil on Macs without one
+}
+
+struct Battery {
+    var percent: Double
+    var pluggedIn: Bool
+    var charging: Bool
+    var minutesLeft: Int?  // until empty, nil while plugged in or while macOS is still estimating
+
+    // Running down: unplugged and no longer full.
+    var inUse: Bool { !pluggedIn && percent < 100 }
 }
 
 struct Container: Identifiable {
@@ -196,6 +208,7 @@ enum Pref {
     static let appCount = "appCount"  // apps listed in the popover
     static let showDocker = "showDocker"
     static let lastContainers = "lastRunningContainers"  // offered back after Docker breaks
+    static let showBattery = "showBattery"  // BatteryTile raw value
 }
 
 // What sits next to the capsule in the menu bar.
@@ -216,6 +229,20 @@ enum LoginItem {
 
     static func set(_ on: Bool) throws {
         if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+    }
+}
+
+// When the Battery tile is shown. On a Mac that stays plugged in, a tile
+// reading "100%" all day is noise.
+enum BatteryTile: String, CaseIterable {
+    case always, inUse, never
+
+    var label: String {
+        switch self {
+        case .always: return "Always"
+        case .inUse: return "When in use"
+        case .never: return "Never"
+        }
     }
 }
 
@@ -266,7 +293,29 @@ func sampleSystem() -> Sample {
         s.cpuTicks = (UInt64(t.0) + UInt64(t.3), UInt64(t.1), UInt64(t.2))  // user + nice, system, idle
     }
     s.thermal = ProcessInfo.processInfo.thermalState
+    s.battery = sampleBattery()
     return s
+}
+
+// The internal battery, as the menu bar's own battery icon reports it.
+func sampleBattery() -> Battery? {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef]
+    else { return nil }
+    for source in sources {
+        // The description belongs to info, so it isn't ours to release.
+        guard let d = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+              d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,  // not a UPS
+              let now = d[kIOPSCurrentCapacityKey] as? Int,
+              let full = d[kIOPSMaxCapacityKey] as? Int, full > 0
+        else { continue }
+        let pluggedIn = d[kIOPSPowerSourceStateKey] as? String != kIOPSBatteryPowerValue
+        let minutes = d[kIOPSTimeToEmptyKey] as? Int ?? -1  // -1 while estimating
+        return Battery(percent: Double(now) / Double(full) * 100, pluggedIn: pluggedIn,
+                       charging: d[kIOPSIsChargingKey] as? Bool ?? false,
+                       minutesLeft: !pluggedIn && minutes > 0 ? minutes : nil)
+    }
+    return nil
 }
 
 // Free and total space on the startup disk, in GB as Finder counts them.
@@ -763,6 +812,7 @@ final class Model: ObservableObject {
     private(set) var cpuHistory: [Double] = []  // percent busy
     private(set) var memHistory: [Double] = []  // GB used
     private(set) var swapHistory: [Double] = []  // GB
+    private(set) var batteryHistory: [Double] = []  // percent charged
     private(set) var apps: [AppUsage] = []
     private(set) var engines: [Engine] = []  // container engines running right now
     private(set) var containers: [Container] = []  // running, across engines
@@ -867,6 +917,7 @@ final class Model: ObservableObject {
         // Disk space barely moves, so once a minute is plenty.
         if tickCount % 12 == 0 { disk = sampleDisk() }
         tickCount += 1
+        if let battery = s.battery { push(&batteryHistory, battery.percent) }
         push(&memHistory, s.memUsed)
         push(&swapHistory, s.swapUsed)
         judge()
@@ -1404,6 +1455,7 @@ struct ContentView: View {
     @AppStorage(Pref.appCount) private var appCount = 5
     @AppStorage(Pref.showDocker) private var showDocker = true
     @State private var showAll = false  // "Show all" lasts until the popover closes
+    @AppStorage(Pref.showBattery) private var showBattery = BatteryTile.inUse.rawValue
 
     var body: some View {
         VStack(spacing: 8) {
@@ -1478,7 +1530,11 @@ struct ContentView: View {
 
     // MARK: Tiles
 
-    @ViewBuilder var tiles: some View {
+    var tiles: some View {
+        TileGrid { systemTiles; batteryTile }
+    }
+
+    @ViewBuilder var systemTiles: some View {
         let s = model.sample
         let swapWord = model.swapTrend > 0.06 ? "growing"
                      : model.swapTrend < -0.06 ? "shrinking" : "steady"
@@ -1523,6 +1579,29 @@ struct ContentView: View {
              parts: disk.map { [($0.total - $0.free, diskColor)] } ?? [], partsTotal: disk?.total ?? 1,
              partsLabel: disk == nil ? nil : "Disk",
              partsHelp: disk.map { String(format: "Startup disk: %.0f GB free of %.0f GB", $0.free, $0.total) } ?? "")
+    }
+
+    @ViewBuilder var batteryTile: some View {
+        if let b = model.sample.battery, batteryTileShown(b) {
+            let color: Color = b.pluggedIn || b.percent > 20 ? .green : b.percent > 10 ? .orange : .red
+            let time = b.minutesLeft.map { String(format: "%d:%02d left", $0 / 60, $0 % 60) }
+            Tile(label: "Battery", value: String(format: "%.0f%%", b.percent),
+                 detail: b.charging ? "Charging" : b.pluggedIn ? "Plugged in" : time ?? "On battery",
+                 detailColor: color == .red ? .red : color == .orange ? .warnText : .secondary,
+                 history: model.batteryHistory, maxY: 100, color: color,
+                 parts: [(b.percent, color)], partsTotal: 100,
+                 partsHelp: b.pluggedIn ? "Connected to power"
+                     : "Running on battery" + (time == nil ? "" : ". Time left is macOS's estimate, in hours and minutes"))
+        }
+    }
+
+    // "When in use": unplugged and below 100%.
+    func batteryTileShown(_ battery: Battery) -> Bool {
+        switch BatteryTile(rawValue: showBattery) ?? .inUse {
+        case .always: return true
+        case .never: return false
+        case .inUse: return battery.inUse
+        }
     }
 
     // MARK: Apps
@@ -1661,6 +1740,41 @@ struct ContentView: View {
     }
 }
 
+// Up to three tiles share a row. Four would cut their text off, so they go two by two.
+struct TileGrid: Layout {
+    var spacing: CGFloat = 8
+
+    private func columns(_ count: Int) -> Int { count == 4 ? 2 : max(count, 1) }
+
+    private func tileWidth(_ width: CGFloat, _ count: Int) -> CGFloat {
+        let columns = CGFloat(columns(count))
+        return max((width - spacing * (columns - 1)) / columns, 0)
+    }
+
+    // Every tile gets the height of the tallest, so the rows line up.
+    private func tileHeight(_ width: CGFloat, _ tiles: Subviews) -> CGFloat {
+        tiles.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }.max() ?? 0
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 320, height: 0)).width
+        let rows = CGFloat((subviews.count + columns(subviews.count) - 1) / columns(subviews.count))
+        let height = tileHeight(tileWidth(width, subviews.count), subviews)
+        return CGSize(width: width, height: max(rows * (height + spacing) - spacing, 0))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let columns = columns(subviews.count)
+        let width = tileWidth(bounds.width, subviews.count)
+        let height = tileHeight(width, subviews)
+        for (i, tile) in subviews.enumerated() {
+            tile.place(at: CGPoint(x: bounds.minX + CGFloat(i % columns) * (width + spacing),
+                                   y: bounds.minY + CGFloat(i / columns) * (height + spacing)),
+                       proposal: ProposedViewSize(width: width, height: height))
+        }
+    }
+}
+
 struct Tile: View {
     let label: String
     let value: String
@@ -1692,7 +1806,7 @@ struct Tile: View {
                 }
                 PartsBar(parts: parts, total: partsTotal)
             }
-            // Same height with or without the label, so the three tiles line up.
+            // Same height with or without the label, so the tiles line up.
             .frame(height: 11)
             .padding(.top, 1)
             .help(partsHelp)
@@ -2341,6 +2455,7 @@ struct SlackNote: View {
 struct SettingsView: View {
     @ObservedObject var model: Model
     let done: () -> Void
+    @AppStorage(Pref.showBattery) private var showBattery = BatteryTile.inUse.rawValue
     @AppStorage(Pref.menuText) private var menuText = MenuText.none.rawValue
     @AppStorage(Pref.appCount) private var appCount = 5
     @AppStorage(Pref.showDocker) private var showDocker = true
@@ -2406,6 +2521,16 @@ struct SettingsView: View {
                     }
                     Divider()
                     SettingRow("Show containers") { Toggle("Show containers", isOn: $showDocker) }
+                    if model.sample.battery != nil {
+                        Divider()
+                        SettingRow("Show Battery") {
+                            Picker("Show Battery", selection: $showBattery) {
+                                ForEach(BatteryTile.allCases, id: \.self) { Text($0.label).tag($0.rawValue) }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                    }
                 }
             }
 
