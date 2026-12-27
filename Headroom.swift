@@ -1169,11 +1169,6 @@ final class Model: ObservableObject {
         if expanded.contains(project) { expanded.remove(project) } else { expanded.insert(project) }
     }
 
-    func toggle(_ app: AppUsage) {
-        if expandedApps.contains(app.name) { expandedApps.remove(app.name) }
-        else { expandedApps.insert(app.name) }
-    }
-
     func stop(_ cs: [Container]) {
         guard !cs.isEmpty else { return }
         let ids = Set(cs.map(\.id))
@@ -1496,6 +1491,31 @@ struct Card<Content: View>: View {
     }
 }
 
+// Rows in a frame of a known height. When they don't fit they scroll, and the bottom
+// edge fades so it's clear there is more; the padding lets the last row clear the fade.
+struct FadingScroll<Content: View>: View {
+    let contentHeight: CGFloat
+    let height: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let overflows = contentHeight > height
+        ScrollView(.vertical) {
+            VStack(spacing: 2) { content() }.padding(.bottom, overflows ? 14 : 0)
+        }
+        .frame(height: height)
+        .mask {
+            VStack(spacing: 0) {
+                Color.black
+                if overflows {
+                    LinearGradient(colors: [.black, .black.opacity(0)],
+                                   startPoint: .top, endPoint: .bottom).frame(height: 18)
+                }
+            }
+        }
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var model: Model
     @State private var sort = SortKey.memory
@@ -1510,6 +1530,14 @@ struct ContentView: View {
     @State private var searching = Model.screenshotSearch != nil
     @State private var query = Model.screenshotSearch ?? ""
     @FocusState private var searchFocused: Bool
+    @State private var searchHeight: CGFloat?  // the list's height when search opened, kept while typing
+    @State private var closedHits: Set<String> = []  // search matches closed by hand
+    @State private var confirmingApp: String?  // the row asking "Quit …?"
+    // The order the rows had when the pointer reached the list. Usage changes every 2 s,
+    // and a row that moves as you click it gets the wrong app.
+    @State private var heldOrder: [String]?
+    @State private var overList = false
+    @State private var headerGrown = false  // the full status card has shown since the popover opened
     @AppStorage(Pref.showBattery) private var showBattery = BatteryTile.inUse.rawValue
 
     var body: some View {
@@ -1517,12 +1545,15 @@ struct ContentView: View {
             if showSettings {
                 SettingsView(model: model) { showSettings = false }
             } else {
-                // Nothing to report, nothing to show: the tiles already say all is well.
-                if !isQuiet { header }
+                // One quiet line while all is well. Once the full card has shown it stays
+                // until the popover closes, so a verdict that flips doesn't move the rows.
+                if isQuiet && !headerGrown { quietHeader } else { header }
                 HStack(spacing: 8) { tiles }
                 appsCard
                 if showDocker {
-                    ForEach(model.engineCards) { EngineCard(engine: $0, model: model) }
+                    ForEach(model.engineCards) {
+                        EngineCard(engine: $0, maxRowsHeight: maxContainerRows, model: model)
+                    }
                 }
                 footer
             }
@@ -1534,8 +1565,16 @@ struct ContentView: View {
             // Open on the list that shows the culprit, unless Dynamic is already picked.
             if sort != .dynamic { sort = model.cause == .cpu ? .cpu : .memory }
         }
+        .onChange(of: isQuiet, initial: true) { if !isQuiet { headerGrown = true } }
+        .onChange(of: sort) { releaseOrder() }
+        .onChange(of: showAll) { releaseOrder() }
+        .onChange(of: query) { releaseOrder(); closedHits = [] }
+        .onChange(of: confirmingApp) { if confirmingApp == nil && !overList { heldOrder = nil } }
         .onDisappear {
             model.closed()
+            releaseOrder()
+            overList = false
+            headerGrown = false
             confirmQuit = false
             showSettings = false
             showAll = false
@@ -1543,7 +1582,26 @@ struct ContentView: View {
         }
     }
 
+    func releaseOrder() {
+        heldOrder = nil
+        confirmingApp = nil
+    }
+
     // MARK: Header
+
+    var quietHeader: some View {
+        HStack(spacing: 6) {
+            Image(systemName: Verdict.smooth.symbol)
+                .symbolRenderingMode(.palette)
+                .foregroundStyle(.white, Verdict.smooth.color)
+            Text(Verdict.smooth.title).foregroundStyle(.secondary)
+            Spacer()
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 10)
+        .frame(height: 20)
+        .accessibilityElement(children: .combine)
+    }
 
     var header: some View {
         let v = model.status.verdict
@@ -1575,8 +1633,7 @@ struct ContentView: View {
         }
     }
 
-    // Smooth with no reason or culprit to name: the green card would only say
-    // "Running smoothly", so it stays out of the way.
+    // Smooth with no reason or culprit to name: one line says it all.
     var isQuiet: Bool {
         model.status.verdict == .smooth && model.reasons.isEmpty && model.culprit == nil
     }
@@ -1689,7 +1746,16 @@ struct ContentView: View {
         let all = model.apps.filter { !engines.contains($0.name) && $0.name != "Headroom" }
         let shown = shownSort
         let key: (AppUsage) -> Double = { shown == .memory ? $0.mb : $0.cpu }
-        let sorted = all.sorted { key($0) > key($1) }
+        let byUsage = all.sorted { key($0) > key($1) }
+        // While the pointer is on the list, rows keep their places and only the numbers change.
+        let sorted: [AppUsage]
+        if let heldOrder {
+            let byName = Dictionary(all.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+            let held = Set(heldOrder)
+            sorted = heldOrder.compactMap { byName[$0] } + byUsage.filter { !held.contains($0.name) }
+        } else {
+            sorted = byUsage
+        }
         let q = query.trimmingCharacters(in: .whitespaces)
         // Apps found through their breakdown (a script, a folder) open on the rows that matched.
         var partHits: [String: [AppPart]] = [:]
@@ -1707,11 +1773,22 @@ struct ContentView: View {
         } else {
             rows = Array(sorted.prefix(appCount))
         }
-        let top = max(rows.first.map(key) ?? 1, 1)
+        // Against the biggest app overall, so a bar means the same in search results.
+        let top = max(byUsage.first.map(key) ?? 1, 1)
         // A full breakdown when opened by hand; otherwise only the rows the search matched.
         let shownParts: (AppUsage) -> [AppPart]? = { app in
-            model.expandedApps.contains(app.name) ? app.parts : partHits[app.name]
+            model.expandedApps.contains(app.name) ? app.parts
+                : closedHits.contains(app.name) ? nil : partHits[app.name]
         }
+        // Rows have fixed heights, so the list's height is arithmetic:
+        // as tall as its content, up to about 14 rows, then it scrolls (in both modes).
+        let contentHeight = rows.reduce(CGFloat(0)) { h, app in
+            let parts = min(shownParts(app)?.count ?? 0, Breakdown.maxRows + 1)
+            return h + 26 + 2 + CGFloat(parts) * (24 + 2)
+        }
+        let loadingHeight = 28 * CGFloat(appCount)  // what the rows will need once they load
+        let listHeight = searching ? searchHeight ?? loadingHeight
+                       : rows.isEmpty ? loadingHeight : min(contentHeight, maxListHeight)
 
         return Card {
             VStack(spacing: 2) {
@@ -1725,6 +1802,7 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button {
+                            searchHeight = listHeight
                             searching = true
                             searchFocused = true
                         } label: {
@@ -1753,64 +1831,101 @@ struct ContentView: View {
                     .font(.subheadline)
                     .fixedSize()
                     .modifier(HoverMenuBackground())
+                    // Fits "Memory", so nothing moves on "CPU"; Dynamic adds its mark.
+                    .frame(minWidth: sort == .dynamic ? 100 : 82, alignment: .trailing)
                 }
+                .frame(height: 22)  // the search field's height
                 .padding(.bottom, 2)
 
                 if rows.isEmpty {
-                    if q.isEmpty {
-                        ProgressView().controlSize(.small).frame(height: 26 * CGFloat(appCount))
-                    } else {
-                        Text("No apps match “\(q)”")
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 6)
-                            .frame(height: 26)
+                    Group {
+                        if q.isEmpty {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("No apps match “\(q)”")
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 6)
+                                .frame(height: 26)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        }
                     }
-                }
-                let list = ForEach(rows) { app in
-                    let parts = shownParts(app)
-                    AppRow(app: app, sort: shown, share: key(app) / top, hot: isHot(app),
-                           open: parts != nil, model: model)
-                    if let parts {
-                        Breakdown(parts: parts, sort: shown)
-                    }
-                }
-                // Rows have fixed heights, so the list's height is arithmetic:
-                // as tall as its content, up to about 14 rows, then it scrolls (in both modes).
-                do {
-                    let height = rows.reduce(CGFloat(0)) { h, app in
-                        let parts = min(shownParts(app)?.count ?? 0, Breakdown.maxRows + 1)
-                        return h + 26 + 2 + CGFloat(parts) * (24 + 2)
-                    }
-                    // When rows overflow, the bottom edge fades so it's clear there is more,
-                    // and the padding lets the last row scroll clear of the fade.
-                    let cap: CGFloat = 26 * 14
-                    let overflows = height > cap
-                    ScrollView(.vertical) {
-                        VStack(spacing: 2) { list }.padding(.bottom, overflows ? 14 : 0)
-                    }
-                    .frame(height: min(height, cap))
-                    .mask {
-                        VStack(spacing: 0) {
-                            Color.black
-                            if overflows {
-                                LinearGradient(colors: [.black, .black.opacity(0)],
-                                               startPoint: .top, endPoint: .bottom).frame(height: 18)
+                    .frame(height: listHeight)
+                } else {
+                    FadingScroll(contentHeight: contentHeight, height: listHeight) {
+                        ForEach(rows) { app in
+                            let parts = shownParts(app)
+                            AppRow(app: app, sort: shown, share: key(app) / top, hot: isHot(app),
+                                   open: parts != nil, confirming: confirming(app), model: model) {
+                                toggle(app, open: parts != nil)
                             }
+                            if let parts {
+                                Breakdown(parts: parts, sort: shown)
+                            }
+                        }
+                    }
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active:
+                            overList = true
+                            if heldOrder == nil { heldOrder = rows.map(\.name) }
+                        case .ended:
+                            overList = false
+                            if confirmingApp == nil { heldOrder = nil }
                         }
                     }
                 }
 
-                if q.isEmpty {
-                    Button(showAll ? "Show top \(appCount)" : "Show all") { showAll.toggle() }
-                        .buttonStyle(.hoverSmall)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.top, 4)
-                        .help(showAll ? "Back to the top \(appCount)" : "Every app, with a breakdown for each")
-                }
+                // Keeps its place while a search hides it, so the popover doesn't resize.
+                Button(showAll ? "Show top \(appCount)" : "Show all") { showAll.toggle() }
+                    .buttonStyle(.hoverSmall)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.top, 4)
+                    .help(showAll ? "Back to the top \(appCount)" : "Every app, with a breakdown for each")
+                    .opacity(q.isEmpty ? 1 : 0)
+                    .disabled(!q.isEmpty)
+                    .accessibilityHidden(!q.isEmpty)
             }
+        }
+    }
+
+    // Height limits that keep the popover on the screen: 350 pt goes to the largest status
+    // card, tiles, titles and footer, 115 pt more to a second row of tiles, and 100 pt to
+    // each engine card's title and notes.
+    static let minContainerRows: CGFloat = 28 * 4
+    var screenHeight: CGFloat { NSScreen.main?.visibleFrame.height ?? 800 }
+    var fixedHeight: CGFloat {
+        let battery = model.sample.battery.map(batteryTileShown) ?? false
+        let swap = swapTileShown(diskLow: (model.disk?.free ?? .infinity) < 10)
+        return battery && swap ? 465 : 350
+    }
+    var cardCount: CGFloat { showDocker ? CGFloat(model.engineCards.count) : 0 }
+
+    // About 14 rows, fewer on a small screen with containers below.
+    var maxListHeight: CGFloat {
+        min(26 * 14, max(28 * 5, screenHeight - fixedHeight - cardCount * (100 + Self.minContainerRows)))
+    }
+
+    var maxContainerRows: CGFloat {
+        max(Self.minContainerRows, (screenHeight - fixedHeight - maxListHeight) / max(cardCount, 1) - 100)
+    }
+
+    func confirming(_ app: AppUsage) -> Binding<Bool> {
+        Binding(get: { confirmingApp == app.name },
+                set: { on in
+                    if on { confirmingApp = app.name } else if confirmingApp == app.name { confirmingApp = nil }
+                })
+    }
+
+    // An open row closes and a closed one opens in full, also when a search opened it.
+    func toggle(_ app: AppUsage, open: Bool) {
+        if open {
+            model.expandedApps.remove(app.name)
+            closedHits.insert(app.name)
+        } else {
+            model.expandedApps.insert(app.name)
+            closedHits.remove(app.name)
         }
     }
 
@@ -1847,6 +1962,7 @@ struct ContentView: View {
         query = ""
         searching = false
         searchFocused = false
+        searchHeight = nil
     }
 
     // The list actually shown: Dynamic resolves to memory or CPU.
@@ -2099,9 +2215,10 @@ struct AppRow: View {
     let share: Double
     let hot: Bool
     let open: Bool  // showing breakdown rows, opened by hand or by a search match
+    @Binding var confirming: Bool
     @ObservedObject var model: Model
+    let toggle: () -> Void
     @State private var hovering = false
-    @State private var confirming = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -2147,21 +2264,21 @@ struct AppRow: View {
             .fill(hovering ? Color.hover : .clear))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
-        .onTapGesture { if app.hasBreakdown && !confirming { model.toggle(app) } }
+        .onTapGesture { if app.hasBreakdown && !confirming { toggle() } }
         .onDisappear { confirming = false }
         .help(tooltip)
         // Rows are reachable with Full Keyboard Access (Tab), and Return or Space opens the breakdown.
         .focusable(!confirming, interactions: .activate)
         .onKeyPress(keys: [.return, .space]) { _ in
             guard app.hasBreakdown, !confirming else { return .ignored }
-            model.toggle(app)
+            toggle()
             return .handled
         }
         .accessibilityElement(children: confirming ? .contain : .ignore)
         .accessibilityLabel(confirming ? "Quit \(app.name)?" : "\(app.name), \(tooltip)")
         .accessibilityAddTraits(app.hasBreakdown ? .isButton : [])
         .accessibilityValue(app.hasBreakdown ? (open ? "expanded" : "collapsed") : "")
-        .accessibilityAction { if app.hasBreakdown { model.toggle(app) } }
+        .accessibilityAction { if app.hasBreakdown { toggle() } }
         .accessibilityActions {
             if canQuit { Button("Quit \(app.name)") { confirming = true } }
         }
@@ -2294,6 +2411,7 @@ struct PartRow: View {
 // resizes to fit, and animating that resize makes the whole window flicker.
 struct EngineCard: View {
     let engine: Engine
+    let maxRowsHeight: CGFloat  // taller lists scroll, so the popover stays on the screen
     @ObservedObject var model: Model
 
     var body: some View {
@@ -2334,13 +2452,9 @@ struct EngineCard: View {
                     DockerDownNote(engine: engine, model: model)
                 } else {
                     CrashNote(engine: engine, model: model)
-                    ForEach(projects, id: \.name) { project in
-                        ProjectRow(name: project.name, items: project.items, model: model)
-                        if model.expanded.contains(engine.name + "/" + project.name) {
-                            ForEach(project.items) { ContainerRow(c: $0, model: model) }
-                        }
-                    }
-                    if projects.isEmpty {
+                    if !projects.isEmpty {
+                        projectList(projects)
+                    } else {
                         Text(app == nil ? "\(engine.name) isn't running"
                              : model.containers.isEmpty && model.stoppedHere.isEmpty && !loaded
                              ? "Loading containers…" : "No containers running")
@@ -2354,6 +2468,21 @@ struct EngineCard: View {
             }
         }
     }
+
+    func projectList(_ projects: [(name: String, items: [Container])]) -> some View {
+        var rowsHeight: CGFloat = 0
+        for p in projects { rowsHeight += 28 + (isOpen(p.name) ? CGFloat(p.items.count) * 26 : 0) }
+        return FadingScroll(contentHeight: rowsHeight, height: min(rowsHeight, maxRowsHeight)) {
+            ForEach(projects, id: \.name) { project in
+                ProjectRow(name: project.name, items: project.items, model: model)
+                if isOpen(project.name) {
+                    ForEach(project.items) { ContainerRow(c: $0, model: model) }
+                }
+            }
+        }
+    }
+
+    func isOpen(_ project: String) -> Bool { model.expanded.contains(engine.name + "/" + project) }
 
     // The first container scan lands a few seconds after the popover opens.
     var loaded: Bool { model.scannedContainers }
@@ -2455,16 +2584,18 @@ struct ContainerRow: View {
                 ProgressView().controlSize(.mini)
             } else {
                 if c.restarting {
-                    if !hovering { Text("Crashing").foregroundStyle(Color.warnText) }
+                    if hovering { stopButton(stopped) }
+                    else { Text("Crashing").foregroundStyle(Color.warnText) }
                 } else {
-                    // CPU steps aside on hover to make room for Stop; the port stays,
-                    // since hovering the row is the only way to reach it.
+                    // CPU steps aside on hover to make room for Stop.
                     if let cpu = c.cpu, cpuShare(cpu) >= 5, !stopped, !hovering {
                         Text(String(format: "%.0f%%", cpuShare(cpu)))
                             .foregroundStyle(Color.warnText)
                             .monospacedDigit()
                             .help("Share of your Mac's CPU")
                     }
+                    // Left of the port, so the port button never moves out from under the pointer.
+                    if hovering { stopButton(stopped) }
                     if let port = c.port, !stopped {
                         // A plain String: SwiftUI formats numbers inside text literals for the
                         // locale, which turned port 8003 into "8,003".
@@ -2482,12 +2613,6 @@ struct ContainerRow: View {
                             .help(Text(verbatim: "Open localhost" + label))
                         }
                     }
-                }
-                if hovering {
-                    Button(stopped ? "Start" : "Stop") {
-                        stopped ? model.start([c]) : model.stop([c])
-                    }
-                    .buttonStyle(.hoverSmall)
                 }
             }
             Text(stopped ? "Stopped" : c.mb.map(formatMB) ?? "")
@@ -2516,6 +2641,11 @@ struct ContainerRow: View {
                 }
             }
         }
+    }
+
+    func stopButton(_ stopped: Bool) -> some View {
+        Button(stopped ? "Start" : "Stop") { stopped ? model.start([c]) : model.stop([c]) }
+            .buttonStyle(.hoverSmall)
     }
 
     // "web · up 9 hr · 7% CPU"
