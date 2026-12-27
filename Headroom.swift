@@ -104,6 +104,13 @@ struct AppPart: Identifiable {
     let count: Int
 }
 
+// Search matches what a row shows: a name, a script, a folder. Case and accents don't matter.
+extension AppPart {
+    func matches(_ q: String) -> Bool {
+        label.localizedStandardContains(q) || (detail?.localizedStandardContains(q) ?? false)
+    }
+}
+
 struct AppUsage: Identifiable {
     var id: String { name }
     let name: String
@@ -1241,6 +1248,10 @@ final class Model: ObservableObject {
     // expands the named apps, and saves the result. It is our own window, so no
     // screen recording permission is needed. For the README and for checking
     // layout changes without reaching for the mouse.
+    // HEADROOM_SEARCH=<text> with --screenshot opens the popover with that search typed in.
+    static let screenshotSearch: String? = CommandLine.arguments.contains("--screenshot")
+        ? ProcessInfo.processInfo.environment["HEADROOM_SEARCH"] : nil
+
     private func screenshot(to path: String) {
         // HEADROOM_APPEARANCE=dark|light shoots either look without touching System Settings.
         if let a = ProcessInfo.processInfo.environment["HEADROOM_APPEARANCE"] {
@@ -1494,6 +1505,11 @@ struct ContentView: View {
     @AppStorage(Pref.showDocker) private var showDocker = true
     @AppStorage(Pref.showSwap) private var showSwap = SwapTile.always.rawValue
     @State private var showAll = false  // "Show all" lasts until the popover closes
+    // Search covers every app, not only the top few, and the breakdown rows inside them.
+    // Like "Show all", it lasts until the popover closes.
+    @State private var searching = Model.screenshotSearch != nil
+    @State private var query = Model.screenshotSearch ?? ""
+    @FocusState private var searchFocused: Bool
     @AppStorage(Pref.showBattery) private var showBattery = BatteryTile.inUse.rawValue
 
     var body: some View {
@@ -1523,6 +1539,7 @@ struct ContentView: View {
             confirmQuit = false
             showSettings = false
             showAll = false
+            endSearch()
         }
     }
 
@@ -1673,18 +1690,51 @@ struct ContentView: View {
         let shown = shownSort
         let key: (AppUsage) -> Double = { shown == .memory ? $0.mb : $0.cpu }
         let sorted = all.sorted { key($0) > key($1) }
-        // "More" lists everything that amounts to anything, in a scrolling list.
-        let rows = showAll ? sorted.filter { $0.mb >= 10 || $0.cpu >= 1 } : Array(sorted.prefix(appCount))
+        let q = query.trimmingCharacters(in: .whitespaces)
+        // Apps found through their breakdown (a script, a folder) open on the rows that matched.
+        var partHits: [String: [AppPart]] = [:]
+        let rows: [AppUsage]
+        if !q.isEmpty {
+            rows = sorted.filter { app in
+                if app.name.localizedStandardContains(q) { return true }
+                let hits = app.parts.filter { $0.matches(q) }
+                if !hits.isEmpty { partHits[app.name] = hits }
+                return !hits.isEmpty
+            }
+        } else if showAll {
+            // "Show all" lists everything that amounts to anything, in a scrolling list.
+            rows = sorted.filter { $0.mb >= 10 || $0.cpu >= 1 }
+        } else {
+            rows = Array(sorted.prefix(appCount))
+        }
         let top = max(rows.first.map(key) ?? 1, 1)
+        // A full breakdown when opened by hand; otherwise only the rows the search matched.
+        let shownParts: (AppUsage) -> [AppPart]? = { app in
+            model.expandedApps.contains(app.name) ? app.parts : partHits[app.name]
+        }
 
         return Card {
             VStack(spacing: 2) {
-                HStack {
-                    Text(rows.contains { isHot($0) } ? "Using the most \(shown == .cpu ? "CPU" : "memory")"
-                         : showAll ? "All apps" : "Top apps")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Spacer()
+                HStack(spacing: 6) {
+                    if searching {
+                        searchField
+                    } else {
+                        Text(rows.contains { isHot($0) } ? "Using the most \(shown == .cpu ? "CPU" : "memory")"
+                             : showAll ? "All apps" : "Top apps")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            searching = true
+                            searchFocused = true
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                        }
+                        .buttonStyle(.hoverPlain)
+                        .keyboardShortcut("f", modifiers: .command)
+                        .help("Search apps (⌘F)")
+                        .accessibilityLabel("Search apps")
+                    }
                     Menu {
                         Picker("Sort by", selection: $sort) {
                             ForEach(SortKey.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -1707,21 +1757,31 @@ struct ContentView: View {
                 .padding(.bottom, 2)
 
                 if rows.isEmpty {
-                    ProgressView().controlSize(.small).frame(height: 26 * CGFloat(appCount))
+                    if q.isEmpty {
+                        ProgressView().controlSize(.small).frame(height: 26 * CGFloat(appCount))
+                    } else {
+                        Text("No apps match “\(q)”")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 6)
+                            .frame(height: 26)
+                    }
                 }
                 let list = ForEach(rows) { app in
+                    let parts = shownParts(app)
                     AppRow(app: app, sort: shown, share: key(app) / top, hot: isHot(app),
-                           model: model)
-                    if model.expandedApps.contains(app.name) {
-                        Breakdown(app: app, sort: shown)
+                           open: parts != nil, model: model)
+                    if let parts {
+                        Breakdown(parts: parts, sort: shown)
                     }
                 }
                 // Rows have fixed heights, so the list's height is arithmetic:
                 // as tall as its content, up to about 14 rows, then it scrolls (in both modes).
                 do {
                     let height = rows.reduce(CGFloat(0)) { h, app in
-                        let open = model.expandedApps.contains(app.name)
-                        let parts = open ? min(app.parts.count, Breakdown.maxRows + 1) : 0
+                        let parts = min(shownParts(app)?.count ?? 0, Breakdown.maxRows + 1)
                         return h + 26 + 2 + CGFloat(parts) * (24 + 2)
                     }
                     // When rows overflow, the bottom edge fades so it's clear there is more,
@@ -1743,13 +1803,50 @@ struct ContentView: View {
                     }
                 }
 
-                Button(showAll ? "Show top \(appCount)" : "Show all") { showAll.toggle() }
-                    .buttonStyle(.hoverSmall)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-                    .padding(.top, 4)
-                    .help(showAll ? "Back to the top \(appCount)" : "Every app, with a breakdown for each")
+                if q.isEmpty {
+                    Button(showAll ? "Show top \(appCount)" : "Show all") { showAll.toggle() }
+                        .buttonStyle(.hoverSmall)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.top, 4)
+                        .help(showAll ? "Back to the top \(appCount)" : "Every app, with a breakdown for each")
+                }
             }
         }
+    }
+
+    var searchField: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Apps, scripts, folders", text: $query)
+                .textFieldStyle(.plain)
+                .focused($searchFocused)
+                .onExitCommand { endSearch() }  // Esc
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    searchFocused = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Clear")
+                .accessibilityLabel("Clear search")
+            }
+            Button("Done") { endSearch() }
+                .buttonStyle(.hoverSmall)
+        }
+        .font(.subheadline)
+        .padding(.leading, 6)
+        .frame(height: 22)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.hover))
+        .onAppear { searchFocused = true }
+    }
+
+    func endSearch() {
+        query = ""
+        searching = false
+        searchFocused = false
     }
 
     // The list actually shown: Dynamic resolves to memory or CPU.
@@ -2001,12 +2098,12 @@ struct AppRow: View {
     let sort: SortKey
     let share: Double
     let hot: Bool
+    let open: Bool  // showing breakdown rows, opened by hand or by a search match
     @ObservedObject var model: Model
     @State private var hovering = false
     @State private var confirming = false
 
     var body: some View {
-        let open = model.expandedApps.contains(app.name)
         HStack(spacing: 8) {
             Image(systemName: "chevron.right")
                 .font(.caption2.weight(.bold))
@@ -2105,13 +2202,13 @@ struct AppRow: View {
 // tabs and extensions, an IDE next to its helpers. Biggest rows first; the
 // long tail folds into one line so the popover stays short.
 struct Breakdown: View {
-    let app: AppUsage
+    let parts: [AppPart]  // all of an app's parts, or only those a search matched
     let sort: SortKey
     static let maxRows = 6
 
     var body: some View {
         let key: (AppPart) -> Double = { sort == .memory ? $0.mb : $0.cpu }
-        let parts = app.parts.sorted { key($0) > key($1) }
+        let parts = parts.sorted { key($0) > key($1) }
         let shown = parts.prefix(Self.maxRows)
         let rest = parts.dropFirst(Self.maxRows)
         ForEach(shown) { PartRow(part: $0, sort: sort) }
